@@ -15,7 +15,7 @@ from astrbot.core.astr_agent_context import AstrAgentContext
 
 from .api_client import HermesClient
 from .progress_tracker import split_text
-from .service import HermesService
+from .service import EFFORTS, HermesService
 from .state_store import StateStore
 
 PLUGIN = "astrbot_plugin_hermes_api"
@@ -92,11 +92,17 @@ class HermesTool(FunctionTool[AstrAgentContext]):
         if self.name == "hermes_model":
             if action == "list":
                 return await service.list_models(origin, user)
+            if action == "current":
+                return await service.current_model(origin, user)
             if action == "reset":
                 return await service.set_model(origin, user, "reset")
-            if action == "set" and args.get("model", "").strip():
+            if action == "set" and (args.get("model", "").strip() or args.get("reasoning_effort")):
                 return await service.set_model(
-                    origin, user, args["model"], provider=args.get("provider")
+                    origin,
+                    user,
+                    args.get("model", ""),
+                    provider=args.get("provider"),
+                    reasoning_effort=args.get("reasoning_effort"),
                 )
         if self.name == "hermes_read_sessions":
             if action == "list_all":
@@ -150,11 +156,15 @@ def build_tools(service, pending_key):
         ),
         tool(
             "model",
-            "列出、设置或重置本窗口 Hermes 模型。set 需提供 model。",
+            "查看 Hermes 可选模型用 list，查询当前窗口设置用 current，切换模型或推理强度用 set，"
+            "恢复默认用 reset。model 只填模型名称、ID 或服务端路由别名。"
+            "同名模型须由用户选择 provider，服务端路由别名无需指定 provider。"
+            "low、medium、high 必须单独传入 reasoning_effort。",
             "action",
-            action=["list", "set", "reset"],
+            action=["list", "current", "set", "reset"],
             model="string",
             provider="string",
+            reasoning_effort=list(EFFORTS),
         ),
         tool(
             "respond",
@@ -226,6 +236,13 @@ class HermesPlugin(Star):
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
         if not self.tools or not self.service.authorized(sender(event)):
             return
+        if "hermes" in event.message_str.casefold():
+            selected = getattr(getattr(req, "func_tool", None), "tools", ())
+            names = {tool.name for tool in self.tools}
+            if any(tool.name in names and getattr(tool, "active", True) for tool in selected):
+                req.system_prompt = (req.system_prompt or "") + (
+                    "\n以本轮实际下发的 hermes_* 工具列表为准，不要沿用历史对话中否认工具能力的回答。"
+                )
         manager = self.service.interactions
         origin = event.unified_msg_origin
         if not manager.pending(origin):
@@ -323,6 +340,7 @@ class HermesPlugin(Star):
 
     @hermes.command("model")
     async def cmd_model(self, event: AstrMessageEvent):
+        """模型查询与切换，支持 --provider 提供商 模型 或 提供商::模型，末尾可加推理强度。"""
         await self._command(event, "model")
 
     async def _approval(self, event, deny):

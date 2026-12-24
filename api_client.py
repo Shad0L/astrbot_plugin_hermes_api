@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from asyncio import sleep as backoff
+from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
 
 import aiohttp
@@ -12,20 +13,48 @@ TERMINAL = {"run.completed", "run.failed", "run.interrupted", "run.cancelled"}
 STALE = {"stale_generation", "approval_not_pending", "clarify_not_pending"}
 
 
+@dataclass(frozen=True)
+class ModelOption:
+    provider: str
+    model: str
+    name: str = ""
+    reasoning: bool | None = None
+    aliases: tuple[str, ...] = ()
+    reasoning_efforts: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class ModelCatalog:
+    options: tuple[ModelOption, ...]
+    profile_model: str = ""
+    profile_provider: str = ""
+    # None means the picker was available, even if it had no configured models.
+    entries: tuple[str, ...] | None = None
+    routes: tuple[str, ...] = ()
+    # Reserved virtual names must not participate in fuzzy model matching.
+    entrances: tuple[str, ...] = ()
+
+
 class GatewayError(Exception):
-    def __init__(self, message, *, expired=False):
+    def __init__(self, message, *, expired=False, kind="other"):
         super().__init__(message)
         self.expired = expired
+        self.kind = kind
 
 
 def http_error(status, payload):
-    error = payload.get("error", payload) if isinstance(payload, dict) else {}
-    code = str(error.get("code", "") if isinstance(error, dict) else error)
-    if status == 401:
-        return GatewayError("API Key 无效，请检查对应 profile 的 .env")
-    if status == 404 or code == "profile_unknown":
+    payload = payload if isinstance(payload, dict) else {}
+    error = payload.get("error", {})
+    code = str(payload.get("code") or (error.get("code", "") if isinstance(error, dict) else error))
+    if status in (401, 403):
+        return GatewayError("网关鉴权失败，请检查对应 profile 的 .env 和访问权限", kind="auth")
+    if code in {"profile_unknown", "profile_not_served", "profile_not_found"}:
         return GatewayError(
-            "资源不存在，请检查目标 profile 是否启用及 gateway.multiplex_profiles 配置"
+            "目标 profile 不存在或未启用，请检查 gateway.multiplex_profiles 配置", kind="profile"
+        )
+    if status in (404, 405, 501):
+        return GatewayError(
+            f"接口或资源不可用（HTTP {status}），请检查 profile 和网关版本", kind="unsupported"
         )
     if status == 409:
         if code in STALE:
@@ -36,7 +65,7 @@ def http_error(status, payload):
         return GatewayError("达到网关并发上限，请稍后重试")
     if code == "invalid_title":
         return GatewayError("会话标题无效或已占用，请尝试其他标题")
-    return GatewayError(f"Hermes 请求失败（HTTP {status}）")
+    return GatewayError(f"Hermes 请求失败（HTTP {status}）", kind="http")
 
 
 def segment(value):
@@ -103,13 +132,106 @@ class HermesClient:
                 data = await resp.json(content_type=None) if await resp.read() else {}
                 if isinstance(data, (dict, list)):
                     return data
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, LookupError):
-            raise GatewayError("网关连接失败、超时或响应无效") from None
-        raise GatewayError("网关响应格式无效")
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            raise GatewayError("网关连接失败或超时", kind="network") from None
+        except (ValueError, LookupError):
+            raise GatewayError("网关响应格式无效", kind="invalid") from None
+        raise GatewayError("网关响应格式无效", kind="invalid")
 
     async def models(self):
+        entries, routes = await self._compat_models()
+        return [*entries, *routes]
+
+    def _catalog_string(self, value):
+        if not isinstance(value, str) or not value.isprintable() or len(value) > 256:
+            return ""
+        return self.redact(value.strip())
+
+    async def _compat_models(self):
         data = await self._request("GET", "/v1/models")
-        return [m["id"] for m in data["data"]]
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            raise GatewayError("网关入口列表格式无效", kind="invalid")
+        entries, routes = [], []
+        for row in data["data"]:
+            if not isinstance(row, dict) or not (mid := self._catalog_string(row.get("id"))):
+                continue
+            # v1.0.8 marks the profile entrance with parent=null and each route with its parent ID.
+            if self._catalog_string(row.get("parent")):
+                routes.append(mid)
+            else:
+                entries.append(mid)
+        return tuple(entries), tuple(routes)
+
+    async def model_options(self, include_unconfigured: bool = False) -> ModelCatalog:
+        """Read the profile picker. Never turn compatibility entries into model IDs."""
+
+        path = "/api/model/options?include_unconfigured=" + str(include_unconfigured).lower()
+        try:
+            data = await self._request("GET", path)
+        except GatewayError as exc:
+            if exc.kind != "unsupported":
+                raise
+            entries, routes = await self._compat_models()
+            if not entries:
+                raise GatewayError("网关未返回有效兼容入口", kind="invalid") from None
+            return ModelCatalog((), entries=entries, routes=routes)
+        if not isinstance(data, dict) or not isinstance(data.get("providers"), list):
+            raise GatewayError("模型目录格式无效", kind="invalid")
+        try:
+            entrances, routes = await self._compat_models()
+        except GatewayError as exc:
+            if exc.kind != "unsupported":
+                raise
+            entrances, routes = (), ()
+        return self._parse_catalog(data, routes, entrances)
+
+    def _parse_catalog(self, data, routes, entrances):
+        clean = self._catalog_string
+        options = {}
+        default = clean(data.get("provider"))
+        default_model = clean(data.get("model"))
+        for row in data["providers"]:
+            if not isinstance(row, dict):
+                continue
+            provider = clean(row.get("slug") or row.get("provider"))
+            raw = row.get("aliases")
+            aliases = tuple(filter(None, map(clean, raw))) if isinstance(raw, list) else ()
+            if row.get("configured") is False or row.get("authenticated") is False:
+                if default and any(
+                    default.casefold() == name.casefold() for name in (provider, *aliases)
+                ):
+                    default = default_model = ""
+                continue
+            if not provider or not isinstance(row.get("models"), list):
+                continue
+            caps = row.get("capabilities")
+            for item in row["models"]:
+                info = item if isinstance(item, dict) else {"id": item}
+                mid = clean(info.get("id"))
+                if not mid:
+                    continue
+                hints = caps.get(mid) if isinstance(caps, dict) else None
+                if not isinstance(hints, dict):
+                    hints = info.get("capabilities")
+                if not isinstance(hints, dict):
+                    hints = info
+                reasoning = hints.get("reasoning", hints.get("supports_reasoning"))
+                levels = hints.get("reasoning_efforts")
+                efforts = None
+                if isinstance(levels, list):
+                    efforts = tuple(level.casefold() for level in map(clean, levels) if level)
+                name = clean(info.get("display_name") or info.get("name")) or mid
+                options[provider, mid] = ModelOption(
+                    provider,
+                    mid,
+                    name,
+                    reasoning if isinstance(reasoning, bool) else None,
+                    aliases,
+                    efforts,
+                )
+        return ModelCatalog(
+            tuple(options.values()), default_model, default, routes=routes, entrances=entrances
+        )
 
     async def create_session(self, title):
         data = await self._request("POST", "/api/sessions", {"title": title})
@@ -133,12 +255,18 @@ class HermesClient:
         )
         return data["data"]
 
-    async def start_run(self, sid, text, *, model=None, provider=None):
+    async def start_run(
+        self, sid, text, *, model=None, provider=None, reasoning_effort: str | None = None
+    ):
         body = {"input": text, "session_id": sid}
         if model and model.strip():
             body["model"] = model.strip()
             if provider and provider.strip():
                 body["provider"] = provider.strip()
+        if reasoning_effort and reasoning_effort.strip():
+            body["model_options"] = {
+                "reasoning": {"enabled": True, "effort": reasoning_effort.strip()}
+            }
         data = await self._request("POST", "/v1/runs", body)
         rid = data.get("run_id")
         segment(rid)

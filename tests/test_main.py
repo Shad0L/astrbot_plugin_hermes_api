@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from .. import api_client
+
 
 class Event:
     def __init__(self, text, user="u", origin="o"):
@@ -91,6 +93,14 @@ async def plugin(tmp_path, monkeypatch, request):
     c.steer = AsyncMock()
     c.stop = AsyncMock()
     c.models = AsyncMock(return_value=["google/gemini-pro", "TOPSECRET"])
+    c.model_options = AsyncMock(
+        return_value=api_client.ModelCatalog(
+            (
+                api_client.ModelOption("google", "google/gemini-pro"),
+                api_client.ModelOption("google", "TOPSECRET"),
+            )
+        )
+    )
     c.list_sessions = AsyncMock(return_value=[{"id": "ext", "source": "cli"}])
     c.history = AsyncMock(return_value=[{"role": "user", "content": "TOPSECRET hi"}])
     c.close = AsyncMock()
@@ -117,13 +127,67 @@ async def test_passthrough(plugin):
     p.context.send_message.assert_not_awaited()
 
 
+async def test_plugin_gateway_profile_paths(plugin):
+    p, _, _ = plugin
+    paths = []
+    for host, profile in [("one", "a"), ("one", "b"), ("two", "a"), ("one", "a")]:
+        instance = type(p)(
+            p.context,
+            {
+                "api_base_url": f"https://{host}.invalid/",
+                "profile": profile,
+                "enable_llm_tools": False,
+            },
+        )
+        try:
+            store = instance.service.store
+            paths.append(store.path)
+            assert instance.service.client.base_url == f"https://{host}.invalid/p/{profile}"
+            w = await store.read("o")
+            if len(paths) == 4:
+                assert (w.model, w.provider, w.reasoning_effort) == ("a", "one", "low")
+            else:
+                assert w.model is w.provider is w.reasoning_effort is None
+                await store.set_model("o", profile, host, "low")
+        finally:
+            await instance.terminate()
+    assert len(set(paths)) == 3 and paths[0] == paths[-1]
+
+
+@pytest.mark.parametrize(
+    "provider,mid", [("nous", "openai/gpt-6.3-astra"), ("custom:myprovider", "org/model:free")]
+)
+async def test_model_command_disambiguation_round_trip(plugin, provider, mid):
+    p, _, c = plugin
+    c.model_options.return_value = api_client.ModelCatalog(
+        (
+            api_client.ModelOption(provider, mid),
+            api_client.ModelOption("other", mid),
+        )
+    )
+    await p.cmd_model(Event(f"/hermes model {mid} low"))
+    reply = p.context.send_message.await_args.args[1]
+    command = f"/hermes model --provider {provider} {mid} low"
+    assert command in reply.splitlines()
+    for text in (command, f"/hermes model {provider}::{mid} low"):
+        await p.cmd_model(Event(text))
+        w = await p.service.store.read("o")
+        assert (w.provider, w.model, w.reasoning_effort) == (provider, mid, "low")
+        await p.cmd_model(Event("/hermes model reset"))
+    for invalid in ("--provider", "--provider nous", "nous::", f"{provider}:{mid} low"):
+        await p.cmd_model(Event("/hermes model " + invalid))
+        assert (await p.service.store.read("o")).model is None
+
+
 async def test_run_and_shutdown(plugin):
     p, f, c = plugin
     e = Event("> go")
     assert f.filter(e, {})
     await asyncio.gather(p.shortcut(e), p.shortcut(Event("> duplicate")))
     e.stop_event.assert_called_once()
-    c.start_run.assert_awaited_once_with("session", "go", model=None, provider=None)
+    c.start_run.assert_awaited_once_with(
+        "session", "go", model=None, provider=None, reasoning_effort=None
+    )
     c.steer.assert_not_awaited()
     await asyncio.sleep(0)
     assert p.service.interactions.pending("o")
@@ -401,6 +465,63 @@ async def test_tools_model_history_control(plugin):
     c.delete_session = AsyncMock()
     await control.call(ctx, action="del", arg="1")
     c.delete_session.assert_not_awaited()
+
+
+async def test_model_schema_and_turns(plugin):
+    p, _, c = plugin
+    tools = tools_for(p)
+    assert len(tools) == 5
+    model = tools["hermes_model"]
+    schema = model.parameters
+    assert schema["additionalProperties"] is False and schema["required"] == ["action"]
+    props = schema["properties"]
+    assert props["action"]["enum"] == ["list", "current", "set", "reset"]
+    assert props["reasoning_effort"]["enum"] == ["low", "medium", "high"]
+    assert "reasoning_effort" in model.description and "current" in model.description
+    mid = "openai/gpt-6.3-astra"
+    c.model_options.return_value = api_client.ModelCatalog((api_client.ModelOption("nous", mid),))
+
+    async def invoke(text, action, **kwargs):
+        return await model.call(wrapper(Event(text)), action=action, **kwargs)
+
+    assert mid in await invoke("查看 Hermes 模型", "list")
+    await invoke("把 Hermes 模型改成 gpt6.3astra", "set", model="gpt6.3astra")
+    assert (await p.service.store.read("o")).model == mid
+    await invoke(
+        "把 Hermes 模型改成 gpt6.3astra low", "set", model="gpt6.3astra", reasoning_effort="low"
+    )
+    assert (await p.service.store.read("o")).reasoning_effort == "low"
+    current = await invoke("Hermes 当前是什么模型", "current")
+    assert "low" in current and mid in current
+    await invoke("把 Hermes 推理调高", "set", reasoning_effort="high")
+    assert (await p.service.store.read("o")).reasoning_effort == "high"
+    await invoke("恢复 Hermes 默认模型", "reset")
+    assert (await p.service.store.read("o")).model is None
+    await p.cmd_model(Event("/hermes model gpt6.3astra low"))
+    await tools["hermes_run_task"].call(wrapper(Event("用 Hermes 查询天气")), task="查询天气")
+    c.start_run.assert_awaited_once_with(
+        "session", "查询天气", model=mid, provider="nous", reasoning_effort="low"
+    )
+
+
+async def test_prompt_respects_available_tools(plugin):
+    p, _, _ = plugin
+    p.service.allowed.add("u")
+    tool = tools_for(p)["hermes_model"]
+    for event, selected, expected in [
+        (Event("查询 HERMES 模型"), [tool], True),
+        (Event("普通聊天"), [tool], False),
+        (Event("Hermes", "outsider"), [tool], False),
+        (Event("Hermes"), [], False),
+        (Event("Hermes"), [SimpleNamespace(name="other")], False),
+        (Event("Hermes"), [SimpleNamespace(name="hermes_model", active=False)], False),
+    ]:
+        req = SimpleNamespace(system_prompt="原文", func_tool=SimpleNamespace(tools=selected))
+        await p.on_llm_request(event, req)
+        assert ("hermes_*" in req.system_prompt) is expected
+        assert req.func_tool.tools == selected
+        if not expected:
+            assert req.system_prompt == "原文"
 
 
 async def test_deterministic_commands(plugin):

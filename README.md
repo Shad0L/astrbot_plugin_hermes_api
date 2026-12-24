@@ -114,7 +114,7 @@ API_SERVER_KEY=替换为你的强随机密钥
 | 分类 | 指令 | 说明 |
 | :--- | :--- | :--- |
 | **状态与帮助** | `/hermes help` | 查看指令帮助 |
-| | `/hermes health` | 检查 Gateway 连通性与鉴权状态 |
+| | `/hermes health` | 检查 Gateway 连通性与鉴权状态，列出兼容入口 |
 | | `/hermes status` | 查看当前窗口的活跃会话与运行状态 |
 | **会话管理** | `/hermes new [标题]` | 新建并切换至新会话（可选标题） |
 | | `/hermes list` | 列出当前窗口绑定的本地会话列表 |
@@ -123,11 +123,20 @@ API_SERVER_KEY=替换为你的强随机密钥
 | | `/hermes history [条数]` | 查看当前会话的历史消息（受 `history_max_chars` 裁剪） |
 | **运行控制** | `/hermes steer <文本>` | 向正在运行中的任务发送纠偏指令 |
 | | `/hermes abort` | 中断当前正在运行的任务 |
-| **模型切换** | `/hermes model` | 查看当前模型覆盖状态与可用模型 |
-| | `/hermes model <简称\|模型ID>` | 为当前会话设置模型覆盖（支持 `model_aliases`、`provider:model`、完整 ID 或唯一子串） |
-| | `/hermes model reset` | 清除模型覆盖，恢复 Hermes 默认模型 |
+| **模型切换** | `/hermes model`、`/hermes model list` | 查看当前窗口设置、模型目录及服务端路由别名 |
+| | `/hermes model current` | 只读本地窗口偏好，无法据此确认实际运行模型 |
+| | `/hermes model <名称或 ID> [low\|medium\|high]` | 设置模型及可选推理强度，省略强度时恢复默认强度 |
+| | `/hermes model --provider nous openai/gpt-6.3-astra low` | 指定提供商，亦可写作 `/hermes model nous::openai/gpt-6.3-astra low`。示例需要对应模型权限 |
+| | `/hermes model high` | 单独调整已有窗口覆盖的推理强度 |
+| | `/hermes model reset` | 清除当前窗口的模型、提供商和推理强度覆盖 |
 | **审批指令** | `/approve [编号] [once\|session\|always]` | 批准指定待审批项（默认级别为 `once`） |
 | | `/deny [编号]` | 拒绝指定待审批项 |
+
+配置的 `model_aliases` 简称优先。含 `/` 的完整 ID 只做精确或忽略大小写的精确匹配。短名还支持唯一子串匹配，以及忽略空格、连字符、点号和下划线的查找。多个候选命中时保留原设置，请复制提示中的命令指定提供商。
+
+插件通过 `/api/model/options` 查询模型目录，通过 `/v1/models` 补充静态路由别名。仅当目录接口不受支持且兼容入口查询成功时，才允许保存未验证的覆盖。鉴权失败、Profile 不存在或网络故障时保留原设置。
+
+窗口偏好随下次任务发送，已有 Hermes 会话的模型设置可能优先生效。推理强度的实际效果取决于模型与提供商。回滚旧版前，请在已设置推理强度的窗口执行 `/hermes model reset`。
 
 ### 3. 自然语言与 LLM 工具调用
 
@@ -143,7 +152,7 @@ API_SERVER_KEY=替换为你的强随机密钥
 | :--- | :--- | :--- |
 | `hermes_run_task` | `task`, `new_session` | 异步向 Hermes 提交新任务，可选新开会话 |
 | `hermes_control` | `action` (`status`/`abort`/`steer`/`list`/`switch`/`history`), `arg` | 查询状态、中断、运行中纠偏、列举/切换会话或读取历史 |
-| `hermes_model` | `action` (`list`/`set`/`reset`), `model`, `provider` | 查看、切换或重置当前会话的模型覆盖 |
+| `hermes_model` | `action` (`list`/`current`/`set`/`reset`), `model`, `provider`, `reasoning_effort` | 查询目录、查看或调整当前窗口的模型与推理强度 |
 | `hermes_respond` | `decision` (`once`/`session`/`always`/`deny`/`clarify`), `number`, `answer` | 代用户回复待审批或待澄清项 |
 | `hermes_read_sessions` | `action` (`list_all`/`read_history`), `session_id`, `limit` | 只读查询同 Profile 下其他会话与历史（需开启 `allow_read_external_sessions`） |
 

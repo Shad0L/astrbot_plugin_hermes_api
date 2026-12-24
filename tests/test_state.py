@@ -1,8 +1,30 @@
 import asyncio
+import json
 
 import pytest
 
 from state_store import StateStore
+
+
+async def test_legacy_window_fields_after_reset(tmp_path):
+    path = tmp_path / "state.json"
+    store = StateStore(path)
+    await store.add("o", "sid", "demo")
+
+    def legacy(*, sessions, current, model, provider):
+        return current, model, provider
+
+    def raw():
+        return json.loads(path.read_text(encoding="utf8"))["o"]
+
+    assert legacy(**raw()) == ("sid", None, None)
+    await store.set_model("o", "one", "p", "low")
+    assert raw()["reasoning_effort"] == "low"
+    await store.set_model("o", "two", "p")
+    assert legacy(**raw()) == ("sid", "two", "p")
+    await store.set_model("o", "one", "p", "medium")
+    await store.set_model("o", None)
+    assert legacy(**raw()) == ("sid", None, None)
 
 
 async def test_model_migrates_per_window(tmp_path):
@@ -10,7 +32,7 @@ async def test_model_migrates_per_window(tmp_path):
     path.write_text('{"o":{"sessions":[{"id":"s","title":"demo"}],"current":"s"}}')
     store = StateStore(path)
     old = await store.read("o")
-    assert old.model is old.provider is None
+    assert old.model is old.provider is old.reasoning_effort is None
     await store.set_model("o", "gemini", "google")
     loaded = await StateStore(path).read("o")
     assert (loaded.model, loaded.provider, loaded.current) == ("gemini", "google", "s")
@@ -18,6 +40,34 @@ async def test_model_migrates_per_window(tmp_path):
     assert (await store.set_model("o", "second")).provider is None
     await store.set_model("o", None)
     assert await StateStore(path).read("o") == old
+
+
+async def test_profile_and_origin_effort_isolation(tmp_path, monkeypatch):
+    a, b = (StateStore(tmp_path / profile / "state.json") for profile in ("a", "b"))
+    await asyncio.gather(
+        a.set_model("o", "a1", "p", "low"),
+        a.set_model("other", "a2", "q", "medium"),
+        b.set_model("o", "b1", "r", "high"),
+    )
+
+    async def values(store, origin):
+        w = await StateStore(store.path).read(origin)
+        return w.model, w.provider, w.reasoning_effort
+
+    assert await values(a, "o") == ("a1", "p", "low")
+    writes = []
+    write = a._write
+
+    def capture(data):
+        writes.append(data["o"])
+        write(data)
+
+    monkeypatch.setattr(a, "_write", capture)
+    await a.set_model("o", None)
+    assert len(writes) == 1
+    assert await values(a, "o") == (None, None, None)
+    assert await values(a, "other") == ("a2", "q", "medium")
+    assert await values(b, "o") == ("b1", "r", "high")
 
 
 async def test_scoped_atomic_state(tmp_path):

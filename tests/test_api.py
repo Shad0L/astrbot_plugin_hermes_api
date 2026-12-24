@@ -115,6 +115,117 @@ async def test_run_overrides(gateway, model, provider, extra):
     assert [body for _, _, _, body in calls] == [{"session_id": "sid", "input": "task", **extra}]
 
 
+async def test_model_options(gateway):
+    client, calls, replies = gateway
+    mid = "openai/gpt-6.3-astra"
+    rows = [
+        {
+            "slug": "nous",
+            "name": "Nous",
+            "models": [mid],
+            "private": "omit",
+            "aliases": ["native"],
+            "capabilities": {
+                mid: {
+                    "reasoning": True,
+                    "reasoning_efforts": ["medium", "high"],
+                    "unexpected": "omit",
+                }
+            },
+        },
+        {"slug": "openrouter", "models": [{"id": mid, "name": "Astra", "reasoning": False}]},
+        {"slug": "other", "configured": False, "models": ["hidden"]},
+        {"slug": "expired", "authenticated": False, "models": [mid]},
+    ]
+    replies.append((200, {"providers": rows, "model": "base", "provider": "default"}))
+    replies.append(
+        (
+            200,
+            {
+                "data": [
+                    {"id": "atri", "root": "atri", "parent": None},
+                    {"id": "prod", "root": mid, "parent": "atri"},
+                ]
+            },
+        )
+    )
+    catalog = await client.model_options()
+    assert [call[1] for call in calls] == [
+        "/p/atri/api/model/options?include_unconfigured=false",
+        "/p/atri/v1/models",
+    ]
+    assert [(o.provider, o.model, o.name, o.reasoning) for o in catalog.options] == [
+        ("nous", mid, mid, True),
+        ("openrouter", mid, "Astra", False),
+    ]
+    assert (catalog.profile_model, catalog.profile_provider) == ("base", "default")
+    assert "omit" not in repr(catalog)
+    assert catalog.entries is None
+    assert catalog.routes == ("prod",)
+    assert catalog.options[0].aliases == ("native",)
+    assert catalog.options[0].reasoning_efforts == ("medium", "high")
+
+
+@pytest.mark.parametrize("status", [404, 405, 501])
+async def test_model_options_fallback(gateway, status):
+    client, calls, replies = gateway
+    replies.extend([(status, {"invalid": KEY}), (200, {"data": [{"id": "atri"}]})])
+    catalog = await client.model_options()
+    assert not catalog.options and catalog.entries == ("atri",)
+    assert not catalog.profile_model and KEY not in repr(catalog)
+    assert calls[-1][1] == "/p/atri/v1/models"
+
+
+@pytest.mark.parametrize(
+    "status,body,kind",
+    [
+        (401, {}, "auth"),
+        (403, {}, "auth"),
+        (503, {}, "http"),
+        (404, {"error": {"code": "profile_unknown"}}, "profile"),
+        (404, {"error": "missing", "code": "profile_not_served"}, "profile"),
+        (200, {"invalid": KEY}, "invalid"),
+    ],
+)
+async def test_catalog_failure_is_not_legacy(gateway, status, body, kind):
+    client, calls, replies = gateway
+    replies.extend([(status, body), (200, {"data": [{"id": "atri"}]})])
+    with pytest.raises(GatewayError) as exc:
+        await client.model_options()
+    assert exc.value.kind == kind and KEY not in str(exc.value)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("first", [(404, {}), (200, {"providers": []})])
+async def test_compatible_endpoint_auth_failure(gateway, first):
+    client, _, replies = gateway
+    replies.extend([first, (401, {"message": KEY})])
+    with pytest.raises(GatewayError) as exc:
+        await client.model_options()
+    assert exc.value.kind == "auth" and KEY not in str(exc.value)
+
+
+@pytest.mark.parametrize("status", [200, 503])
+async def test_effort_body_no_retry(gateway, status):
+    client, calls, replies = gateway
+    replies.append((status, {"run_id": "rid"}))
+    run = client.start_run("s", "go", model="a/b", provider="p", reasoning_effort="low")
+    if status == 200:
+        assert await run == "rid"
+    else:
+        with pytest.raises(GatewayError):
+            await run
+    assert [call[3] for call in calls] == [
+        {
+            "session_id": "s",
+            "input": "go",
+            "model": "a/b",
+            "provider": "p",
+            "model_options": {"reasoning": {"enabled": True, "effort": "low"}},
+        }
+    ]
+
+
 @pytest.mark.parametrize(
     "status,code,match",
     [

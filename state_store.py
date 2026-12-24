@@ -15,6 +15,7 @@ class Window:
     current: str | None = None
     model: str | None = None
     provider: str | None = None
+    reasoning_effort: str | None = None
 
     def at(self, index):
         if not 1 <= index <= len(self.sessions):
@@ -56,16 +57,26 @@ class StateStore:
             if edit:
                 edit(window)
                 data[origin] = asdict(window)
+                # Older Window constructors reject unknown keys, even when null.
+                if window.reasoning_effort is None:
+                    data[origin].pop("reasoning_effort")
                 self._write(data)
             return window
 
     async def read(self, origin):
         return await asyncio.to_thread(self._transaction, origin)
 
-    async def set_model(self, origin, model: str | None, provider: str | None = None) -> Window:
+    async def set_model(
+        self,
+        origin,
+        model: str | None,
+        provider: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> Window:
         def edit(w):
             w.model = model
             w.provider = provider if model else None
+            w.reasoning_effort = reasoning_effort if model else None
 
         return await asyncio.to_thread(self._transaction, origin, edit)
 

@@ -2,14 +2,20 @@
 
 import asyncio
 import json
+import re
 from contextlib import aclosing
 from dataclasses import dataclass
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from .api_client import TERMINAL, GatewayError
+from .api_client import TERMINAL, GatewayError, ModelCatalog, ModelOption
 from .interaction_manager import InteractionManager, validate_response
 from .progress_tracker import ProgressTracker
+
+EFFORTS = ("low", "medium", "high")
+UNSUPPORTED_EFFORTS = {"ultra", "max", "xhigh", "minimal", "none", "persistent"}
+EFFORT_HELP = "推理强度仅支持 low、medium、high"
+CATALOG_LIMIT = 20
 
 
 @dataclass
@@ -25,6 +31,46 @@ def positive(value):
     return int(value)
 
 
+def _normalized(name):
+    return re.sub(r"[ ._-]", "", name.casefold())
+
+
+def _alias_target(target):
+    target = target.strip()
+    if "::" in target:
+        provider, _, model = target.partition("::")
+    else:
+        provider, sep, model = target.partition(":")
+        if not sep or "/" in provider:
+            return target or None, None
+        if provider.casefold() == "custom" and ":" in model:
+            key, _, model = model.partition(":")
+            provider += ":" + key
+    if not provider.strip() or not model.strip():
+        return None, None
+    return model.strip(), provider.strip()
+
+
+def _model_selector(query, provider):
+    parts = query.split(maxsplit=2)
+    if parts[0] == "--provider":
+        if len(parts) != 3:
+            raise GatewayError(
+                "用法：/hermes model --provider <provider> <model> [low|medium|high]"
+            )
+        _, selected, query = parts
+    elif "::" in query:
+        selected, _, query = query.partition("::")
+    else:
+        return query, provider
+    selected, query = selected.strip(), query.strip()
+    if not selected or not query or any(ch.isspace() for ch in selected):
+        raise GatewayError("请提供完整的 provider 和模型 ID")
+    if provider and provider.casefold() != selected.casefold():
+        raise GatewayError("指定的 provider 冲突，请只选择一个")
+    return query, selected
+
+
 def resolve_model(
     query: str, available: list[str], aliases: dict[str, str]
 ) -> tuple[str | None, str | None, list[str]]:
@@ -34,16 +80,24 @@ def resolve_model(
     folded = query.casefold()
     for name, target in aliases.items():
         if name.casefold() == folded:
-            target = target.strip()
-            provider, sep, model = target.partition(":")
-            if sep and provider.strip() and model.strip():
-                return model.strip(), provider.strip(), [target]
-            if target and not sep:
-                return target, None, [target]
-            return None, None, []
+            model, provider = _alias_target(target)
+            return model, provider, [target.strip()] if model else []
     if query in available:
         return query, None, [query]
-    hits = [name for name in dict.fromkeys(available) if folded in name.casefold()]
+    names = list(dict.fromkeys(available))
+    hits = [name for name in names if name.casefold() == folded]
+    if "/" in query:
+        return (hits[0] if len(hits) == 1 else None), None, hits
+    if not hits:
+        hits = [name for name in names if name.rsplit("/", 1)[-1].casefold() == folded]
+    if not hits:
+        hits = [name for name in names if folded in name.casefold()]
+    if not hits and (key := _normalized(query)):
+        hits = [
+            name
+            for name in names
+            if key in (_normalized(name), _normalized(name.rsplit("/", 1)[-1]))
+        ]
     return (hits[0] if len(hits) == 1 else None), None, hits
 
 
@@ -56,6 +110,104 @@ def model_aliases(value):
     if not isinstance(value, dict):
         return {}
     return {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _window_model(win):
+    if not win.model:
+        return "当前窗口无覆盖，继承 Hermes Profile 默认模型、Provider 和推理强度"
+    route = f"{win.provider}:{win.model}" if win.provider else win.model
+    return (
+        f"当前窗口覆盖 {route}（Provider {win.provider or '继承 Profile 默认'}，"
+        f"推理强度 {win.reasoning_effort or '继承 Profile 默认'}）\n"
+        "下次任务将请求此设置，复用已有 Hermes 会话时，服务端会话级模型设置可能优先生效。"
+    )
+
+
+def _limited(items, separator="、", *, total=None):
+    total = len(items) if total is None else total
+    shown = separator.join(items[:CATALOG_LIMIT])
+    if total > CATALOG_LIMIT:
+        shown += f"\n共 {total} 项，省略 {total - CATALOG_LIMIT} 项，可直接指定模型 ID。"
+    return shown
+
+
+def _capability(option: ModelOption | None, effort=None):
+    if option and option.reasoning is False:
+        if effort:
+            raise GatewayError("该模型不支持推理强度控制，已保留原设置")
+        return "不支持推理强度控制"
+    if option and option.reasoning_efforts is not None:
+        levels = "、".join(option.reasoning_efforts) or "无"
+        if effort and effort not in option.reasoning_efforts:
+            raise GatewayError(f"该模型声明支持的推理强度为 {levels}，已保留原设置")
+        return "目录声明推理强度 " + levels
+    if option and option.reasoning is True:
+        return "目录提示支持推理（以实际运行为准）"
+    return "推理能力未知，最终效果以服务端执行为准" if effort else ""
+
+
+def _catalog_text(catalog: ModelCatalog, aliases):
+    lines = []
+    if catalog.entries is not None:
+        lines.append(
+            "兼容降级，当前仅获得兼容入口（/v1/models），非完整目录：" + _limited(catalog.entries)
+        )
+    else:
+        if catalog.profile_model:
+            provider = catalog.profile_provider or "未知"
+            lines.append(f"Hermes Profile 默认配置 {provider}:{catalog.profile_model}")
+        rows = []
+        for option in catalog.options[:CATALOG_LIMIT]:
+            label = f" {option.name}" if option.name and option.name != option.model else ""
+            hint = _capability(option)
+            rows.append(
+                f"{option.provider}::{option.model}{label}" + (f"（{hint}）" if hint else "")
+            )
+        lines.append("已配置模型：" + (_limited(rows, total=len(catalog.options)) or "暂无"))
+    if catalog.routes:
+        lines.append("服务端路由别名：" + _limited(catalog.routes))
+    if aliases:
+        lines.append("模型简称：" + _limited(list(aliases)))
+    return "\n".join(lines)
+
+
+def _candidates(catalog, provider):
+    if not provider:
+        return catalog.options
+    key = provider.casefold()
+    exact = [opt for opt in catalog.options if opt.provider.casefold() == key]
+    return exact or [
+        opt for opt in catalog.options if any(alias.casefold() == key for alias in opt.aliases)
+    ]
+
+
+def _select_route(query, provider, candidates, catalog, aliases, effort):
+    """Resolve IDs first, then expand back to every matching provider route."""
+    if query in catalog.routes:
+        return ModelOption("", query), ""
+    if any(query.casefold() == name.casefold() for name in (catalog.entries or catalog.entrances)):
+        raise GatewayError("未找到底层模型，该名称是 Profile 兼容入口，请指定模型 ID")
+    _, _, hits = resolve_model(query, [opt.model for opt in candidates], {})
+    matched = set(hits)
+    routes = [opt for opt in candidates if opt.model in matched]
+    if len(routes) > 1:
+        suffix = f" {effort}" if effort else ""
+        choices = [f"/hermes model --provider {opt.provider} {opt.model}{suffix}" for opt in routes]
+        raise GatewayError("匹配多个模型，请复制其中一条命令：\n" + _limited(choices, "\n"))
+    if routes:
+        return routes[0], ""
+    if not catalog.entries:
+        if "/" in query:
+            near = [opt for opt in candidates if query.casefold() in opt.model.casefold()]
+            if near:
+                raise GatewayError(
+                    "未找到精确模型 ID，请确认相近候选：\n"
+                    + _limited([f"{opt.provider}::{opt.model}" for opt in near], "\n")
+                )
+        raise GatewayError("未找到模型。\n" + _catalog_text(catalog, aliases))
+    if not provider and re.match(r"^[^/:\s]+:[^/\s]+/", query):
+        raise GatewayError("请使用 /hermes model --provider <provider> <model> 指定提供商")
+    return ModelOption(provider, query), _catalog_text(catalog, {}) + "\n已保存未验证的窗口覆盖。\n"
 
 
 class HermesService:
@@ -104,8 +256,20 @@ class HermesService:
     async def list_models(self, origin, user) -> str:
         return await self._execute(origin, user, "model")
 
-    async def set_model(self, origin, user, query: str, *, provider=None) -> str:
-        return await self._execute(origin, user, "model", query.strip(), provider=provider)
+    async def current_model(self, origin, user) -> str:
+        return await self._execute(origin, user, "model", "current")
+
+    async def set_model(
+        self, origin, user, query: str = "", *, provider=None, reasoning_effort: str | None = None
+    ) -> str:
+        return await self._execute(
+            origin,
+            user,
+            "model",
+            query.strip(),
+            provider=provider,
+            reasoning_effort=reasoning_effort,
+        )
 
     async def respond_interaction(
         self, origin, user, *, decision: str, number: int | None = None, answer: str = ""
@@ -177,27 +341,78 @@ class HermesService:
             message = "操作失败，请检查网关响应和本地数据目录"
         return self.client.redact(message)
 
-    async def _model(self, origin, query, provider):
-        if query.casefold() in {"reset", "default", "默认", "清除"}:
+    async def _model(self, origin, query, provider, reasoning_effort=None):
+        action = query.casefold()
+        if action in {"reset", "default", "默认", "清除"}:
             await self.store.set_model(origin, None)
-            return "已恢复 Hermes 默认模型"
+            return "已清空当前窗口覆盖，恢复 Hermes Profile 默认模型、Provider 和推理强度"
+        if action == "current":
+            return _window_model(await self.store.read(origin))
+        if reasoning_effort is not None and reasoning_effort not in EFFORTS:
+            return EFFORT_HELP
+        if not query and reasoning_effort:
+            return await self._set_effort(origin, reasoning_effort)
         aliases = model_aliases(self.config.get("model_aliases", {}))
-        model, source, hits = resolve_model(query, [], aliases)
-        if not model:
-            available = await self.client.models()
-            choices = "、".join([*available, *aliases]) or "无"
-            if not query:
-                win = await self.store.read(origin)
-                current = (f"{win.provider}:" if win.provider else "") + (win.model or "默认")
-                return f"当前模型 {current}\n可用模型及简称 {choices}"
-            model, source, hits = resolve_model(query, available, aliases)
-            if not model:
-                if hits:
-                    return "匹配多个模型，请指定 " + "、".join(hits)
-                return "未找到模型，可选 " + choices
-        source = (provider or "").strip() or source
-        await self.store.set_model(origin, model, source)
-        return "下次任务使用 " + (f"{source}:" if source else "") + model
+        if action in {"", "list"}:
+            win = await self.store.read(origin)
+            return (
+                _window_model(win)
+                + "\n"
+                + _catalog_text(await self.client.model_options(), aliases)
+            )
+
+        provider = (provider or "").strip()
+        if not any(key.casefold() == action for key in aliases):
+            query, provider = _model_selector(query, provider)
+        model, source, _ = resolve_model(query, [], aliases)
+        if model:
+            return await self._save_model(
+                origin, ModelOption(provider or source or "", model), reasoning_effort
+            )
+
+        catalog = await self.client.model_options()
+        candidates = _candidates(catalog, provider)
+        folded = query.casefold()
+        # Literal IDs and aliases may themselves end in an effort word.
+        if query not in catalog.routes and not any(
+            opt.model.casefold() == folded for opt in candidates
+        ):
+            if folded in EFFORTS and not provider and not reasoning_effort:
+                return await self._set_effort(origin, folded, catalog)
+            parts = query.rsplit(None, 1)
+            if len(parts) == 2 and parts[1].casefold() in UNSUPPORTED_EFFORTS:
+                return EFFORT_HELP
+            if len(parts) == 2 and parts[1].casefold() in EFFORTS:
+                query = parts[0]
+                reasoning_effort = reasoning_effort or parts[1].casefold()
+                model, source, _ = resolve_model(query, [], aliases)
+        if model:
+            option, notice = ModelOption(provider or source or "", model), ""
+        else:
+            option, notice = _select_route(
+                query, provider, candidates, catalog, aliases, reasoning_effort
+            )
+        return notice + await self._save_model(origin, option, reasoning_effort)
+
+    async def _save_model(self, origin, option, effort):
+        hint = _capability(option, effort)
+        win = await self.store.set_model(origin, option.model, option.provider or None, effort)
+        return _window_model(win) + ("\n" + hint if hint else "")
+
+    async def _set_effort(self, origin, effort, catalog=None):
+        win = await self.store.read(origin)
+        if not win.model:
+            return "请先为当前窗口设置模型"
+        catalog = catalog or await self.client.model_options()
+        option = next(
+            (
+                opt
+                for opt in catalog.options
+                if opt.model == win.model and opt.provider == win.provider
+            ),
+            ModelOption(win.provider or "", win.model),
+        )
+        return await self._save_model(origin, option, effort)
 
     async def _history(self, window, limit, session_id, max_chars):
         sid = session_id or window.current
@@ -240,6 +455,7 @@ class HermesService:
         *,
         new_session=False,
         provider=None,
+        reasoning_effort=None,
         session_id=None,
         max_chars=None,
     ):
@@ -248,14 +464,15 @@ class HermesService:
             return (
                 "/hermes help | health | new [标题] | list | sw <序号> | del <序号>\n"
                 "/hermes status | history [条数] | steer <内容> | abort\n"
-                "/hermes model [名称|reset] · /approve [编号] [once|session|always] · /deny [编号]\n"
+                "/hermes model [list|current|reset] · /hermes model [--provider 提供商] 模型 [low|medium|high]\n"
+                "/approve [编号] [once|session|always] · /deny [编号]\n"
                 + (f"{self.prefix} <任务>\n" if self.prefix else "")
                 + "审批 [序号] y/s/a/n（一次/会话/永久/拒绝） · 澄清 [序号] r <回答>"
             )
         if command == "health":
-            return "网关可用 · " + ", ".join(await self.client.models())
+            return "网关可用 · 兼容入口 " + ", ".join(await self.client.models())
         if command == "model":
-            return await self._model(origin, arg.strip(), provider)
+            return await self._model(origin, arg.strip(), provider, reasoning_effort)
         if command == "external":
             if not self.config.get("allow_read_external_sessions", False):
                 return "未开启外部会话只读查询"
@@ -332,7 +549,13 @@ class HermesService:
                 return "已创建并切换至 " + title
         if command != "start":
             return "请查看 /hermes help"
-        rid = await self.client.start_run(sid, arg, model=window.model, provider=window.provider)
+        rid = await self.client.start_run(
+            sid,
+            arg,
+            model=window.model,
+            provider=window.provider,
+            reasoning_effort=window.reasoning_effort,
+        )
         if self.closed:
             return "插件正在卸载"
         run = Run(rid, user)
