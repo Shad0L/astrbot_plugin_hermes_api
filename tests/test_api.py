@@ -1,5 +1,6 @@
 from pathlib import Path
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import web
@@ -8,6 +9,21 @@ from aiohttp.test_utils import TestServer
 from api_client import GatewayError, HermesClient
 
 KEY = "testing-secret"
+
+
+class AsyncTimeout(Exception):
+    """Stand in for Python 3.10's separate asyncio.TimeoutError on newer Python."""
+
+
+@pytest.mark.parametrize("timeout", [TimeoutError, AsyncTimeout])
+async def test_distinct_timeout_classes(monkeypatch, timeout):
+    monkeypatch.setattr("api_client.asyncio", SimpleNamespace(TimeoutError=AsyncTimeout))
+    client = HermesClient()
+    client._http = Mock(side_effect=timeout(KEY))
+    with pytest.raises(GatewayError) as error:
+        await client.model_options()
+    assert error.value.kind == "network" and KEY not in str(error.value)
+    client._http.assert_called_once()
 
 
 @pytest.fixture

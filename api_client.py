@@ -132,7 +132,7 @@ class HermesClient:
                 data = await resp.json(content_type=None) if await resp.read() else {}
                 if isinstance(data, (dict, list)):
                     return data
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
             raise GatewayError("网关连接失败或超时", kind="network") from None
         except (ValueError, LookupError):
             raise GatewayError("网关响应格式无效", kind="invalid") from None

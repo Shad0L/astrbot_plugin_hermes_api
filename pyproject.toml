@@ -8,7 +8,7 @@ package-dir = {astrbot_plugin_hermes_api = "."}
 
 [project]
 name = "astrbot_plugin_hermes_api"
-version = "0.2.0"
+version = "0.2.1"
 requires-python = ">=3.10"
 dependencies = ["aiohttp>=3.9,<4"]
 
