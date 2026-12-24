@@ -133,8 +133,13 @@ class HermesClient:
         )
         return data["data"]
 
-    async def start_run(self, sid, text):
-        data = await self._request("POST", "/v1/runs", {"input": text, "session_id": sid})
+    async def start_run(self, sid, text, *, model=None, provider=None):
+        body = {"input": text, "session_id": sid}
+        if model and model.strip():
+            body["model"] = model.strip()
+            if provider and provider.strip():
+                body["provider"] = provider.strip()
+        data = await self._request("POST", "/v1/runs", body)
         rid = data.get("run_id")
         segment(rid)
         return rid

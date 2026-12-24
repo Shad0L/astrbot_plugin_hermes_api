@@ -5,6 +5,21 @@ import pytest
 from state_store import StateStore
 
 
+async def test_model_migrates_per_window(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text('{"o":{"sessions":[{"id":"s","title":"demo"}],"current":"s"}}')
+    store = StateStore(path)
+    old = await store.read("o")
+    assert old.model is old.provider is None
+    await store.set_model("o", "gemini", "google")
+    loaded = await StateStore(path).read("o")
+    assert (loaded.model, loaded.provider, loaded.current) == ("gemini", "google", "s")
+    assert (await store.read("other")).model is None
+    assert (await store.set_model("o", "second")).provider is None
+    await store.set_model("o", None)
+    assert await StateStore(path).read("o") == old
+
+
 async def test_scoped_atomic_state(tmp_path):
     path = tmp_path / "data" / "state.json"
     store = StateStore(path)

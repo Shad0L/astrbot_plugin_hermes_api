@@ -23,6 +23,35 @@
     "default": [],
     "hint": "留空时所有人均可发起任务。群聊务必设置白名单"
   },
+  "enable_llm_tools": {
+    "description": "注册 AstrBot LLM 工具并注入待交互摘要",
+    "type": "bool",
+    "default": true
+  },
+  "llm_tool_mode": {
+    "description": "Hermes 委派模式",
+    "type": "string",
+    "options": ["explicit_only", "proactive"],
+    "default": "explicit_only",
+    "hint": "explicit_only 要求本轮提及 Hermes，proactive 允许主动委派复杂任务。审批始终需要用户明确表态"
+  },
+  "model_aliases": {
+    "description": "模型简称映射（JSON）",
+    "type": "string",
+    "default": "{}",
+    "hint": "例如 {\"gemini\": \"google/gemini-2.5-pro\"}，也可使用 provider:model"
+  },
+  "allow_read_external_sessions": {
+    "description": "允许只读查询同 Profile 下其他会话及消息",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后可查询 CLI、其他渠道和其他窗口的聊天记录。白名单为空时所有用户均可请求，建议先设置白名单"
+  },
+  "history_max_chars": {
+    "description": "历史记录最大字符数（优先保留最新内容）",
+    "type": "int",
+    "default": 4000
+  },
   "quick_prefix": {
     "description": "任务快捷前缀",
     "type": "string",
