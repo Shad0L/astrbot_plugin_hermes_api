@@ -61,8 +61,9 @@ API_SERVER_KEY=替换为你的强随机密钥
 
 任选以下一种方式安装：
 
-1. **WebUI 上传（推荐）**：前往 [GitHub Releases](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2FShad0L%2Fastrbot_plugin_hermes_api%2Freleases) 下载最新 ZIP 包，在 AstrBot 管理后台的插件管理页直接上传安装。
-2. **手动部署**：将仓库克隆或解压至 AstrBot 插件目录，然后重启 AstrBot：
+1. **AstrBot 官方插件源（推荐）**：在 AstrBot 管理后台进入「插件市场」，搜索 `Hermes Gateway` 或 `astrbot_plugin_hermes_api` 直接安装。
+2. **WebUI 上传 ZIP**：前往 [GitHub Releases](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2FShad0L%2Fastrbot_plugin_hermes_api%2Freleases) 下载最新 ZIP 包，在 AstrBot 管理后台的插件管理页手动上传安装。
+3. **手动部署**：将仓库克隆或解压至 AstrBot 插件目录，然后重启 AstrBot：
 
    ```bash
    git clone https://github.com/Shad0L/astrbot_plugin_hermes_api.git data/plugins/astrbot_plugin_hermes_api
