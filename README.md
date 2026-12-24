@@ -2,7 +2,7 @@
 
 在 QQ、微信、Telegram 等 AstrBot 聊天窗口使用 Hermes Agent 1.0.8+。插件用 aiohttp 直连原生 Gateway API Server，支持命名 Profile、会话切换、工具进度、交互审批、澄清、纠偏与中断。MIT 许可。
 
-> **先设置白名单。** Gateway 可以执行终端命令并访问文件。默认 `allowed_users` 为空时，任何能联系机器人的用户都能发起任务、删除本窗口会话，还能通过 LLM 工具查询同一 Profile 下其他窗口、CLI 和其他渠道的聊天记录。查询结果会进入 AstrBot 所用模型的上下文，群聊回复对群成员可见。如需隔离历史，请关闭 `allow_read_external_sessions`。
+> **先设置白名单。** Gateway 可以执行终端命令并访问文件。默认 `allowed_users` 为空时，任何能联系机器人的用户都能发起任务、查看和删除本窗口会话。外部历史查询默认关闭。开启 `allow_read_external_sessions` 后，授权用户还可查询同一 Profile 下其他窗口、CLI 和其他渠道的聊天记录。查询结果会进入 AstrBot 所用模型的上下文，群聊回复对群成员可见。
 
 ## 开启 Hermes Gateway
 
@@ -57,7 +57,7 @@
 | enable_llm_tools | true | 注册五个 LLM 工具，待交互时向模型提供摘要。关闭后仍可使用固定命令和精确口令 |
 | llm_tool_mode | explicit_only | 默认要求本轮提及 Hermes。设为 `proactive` 可主动委派终端、文件、代码和多步任务 |
 | model_aliases | `{}` | JSON 字符串，如 `{"gemini":"google/gemini-2.5-pro","fast":"google:gemini-flash"}`。冒号前为 provider，斜杠保留在模型 ID 中 |
-| allow_read_external_sessions | true | 允许只读查询网关返回的同 Profile 会话列表和历史。关闭后仅能读取本窗口已登记会话 |
+| allow_read_external_sessions | false | 默认仅能读取本窗口已登记会话。开启后允许只读查询同 Profile 的会话列表和历史 |
 | history_max_chars | 4000 | 历史文本字符上限，超限优先保留最近的完整消息，并标出截断 |
 | quick_prefix | `>` | 启动任务的前缀，空值关闭 |
 | auto_create_session | true | 首个任务自动新建会话 |
@@ -98,7 +98,7 @@
 
 ### 自然语言调用
 
-在支持工具调用的 AstrBot 对话中，可以说“用 Hermes 帮我检查代码”“把 Hermes 模型改成 gemini”或“查看 Hermes 最近的 CLI 会话”。任务提交后会立即回执，进度和结果直接推送到原窗口。模型选择依次匹配简称、完整 ID、忽略大小写的唯一子串，出现多个候选时保持原设置。
+在支持工具调用的 AstrBot 对话中，可以说“用 Hermes 帮我检查代码”或“把 Hermes 模型改成 gemini”。开启外部历史查询后，还可以说“查看 Hermes 最近的 CLI 会话”。任务提交后会立即回执，进度和结果直接推送到原窗口。模型选择依次匹配简称、完整 ID、忽略大小写的唯一子串，出现多个候选时保持原设置。
 
 有待交互时，`hermes_respond` 会核对本轮用户原文、可见编号和当前仍在等待的请求。主动模式只放宽任务委派条件，审批规则保持一致。
 

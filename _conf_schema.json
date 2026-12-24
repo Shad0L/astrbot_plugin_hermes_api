@@ -44,8 +44,8 @@
   "allow_read_external_sessions": {
     "description": "允许只读查询同 Profile 下其他会话及消息",
     "type": "bool",
-    "default": true,
-    "hint": "包括 CLI、其他渠道和其他窗口的聊天记录。白名单为空时所有用户均可请求，敏感环境请关闭"
+    "default": false,
+    "hint": "开启后可查询 CLI、其他渠道和其他窗口的聊天记录。白名单为空时所有用户均可请求，建议先设置白名单"
   },
   "history_max_chars": {
     "description": "历史记录最大字符数（优先保留最新内容）",

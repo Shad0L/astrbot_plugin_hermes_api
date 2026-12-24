@@ -82,8 +82,9 @@ async def test_models_and_start(svc):
         assert win.model is win.provider is None
 
 
-async def test_history_scopes(svc):
-    svc.config["allow_read_external_sessions"] = False
+@pytest.mark.parametrize("settings", [{}, {"allow_read_external_sessions": False}])
+async def test_history_scopes(svc, settings):
+    svc.config.update(settings)
     await svc.store.add("o", "old", "first")
     await svc.store.add("o", "current", "second")
     await svc.list_external_sessions("o", "u")
@@ -97,6 +98,7 @@ async def test_history_scopes(svc):
 
 
 async def test_external_read_only(svc):
+    svc.config["allow_read_external_sessions"] = True
     await svc.list_external_sessions("o", "stranger")
     await svc.read_history("o", "stranger", session_id="ext")
     svc.client.list_sessions.assert_not_awaited()
@@ -127,6 +129,7 @@ async def test_service_acl_and_redaction(svc):
 
 
 async def test_history_omits_partial_older_messages(svc):
+    svc.config["allow_read_external_sessions"] = True
     text = await svc.read_history("o", "u", session_id="ext", max_chars=400)
     assert text == "【已截断】\nassistant · [已隐藏] latest"
     short = await svc.read_history("o", "u", session_id="ext", max_chars=5)

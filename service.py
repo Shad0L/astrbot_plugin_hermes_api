@@ -204,7 +204,7 @@ class HermesService:
         if not sid:
             return "请先 /hermes new"
         if not any(s["id"] == sid for s in window.sessions) and not self.config.get(
-            "allow_read_external_sessions", True
+            "allow_read_external_sessions", False
         ):
             return "未开启外部会话只读查询"
         cap = max(1, self.config.get("history_max_chars", 4000))
@@ -257,7 +257,7 @@ class HermesService:
         if command == "model":
             return await self._model(origin, arg.strip(), provider)
         if command == "external":
-            if not self.config.get("allow_read_external_sessions", True):
+            if not self.config.get("allow_read_external_sessions", False):
                 return "未开启外部会话只读查询"
             limit = positive(arg)
             sessions = await self.client.list_sessions()

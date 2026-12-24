@@ -284,7 +284,7 @@ def test_schema():
     schema = json.loads((Path(__file__).parents[1] / "_conf_schema.json").read_text("utf8"))
     assert schema["enable_llm_tools"]["default"] is True
     assert schema["llm_tool_mode"]["default"] == "explicit_only"
-    assert schema["allow_read_external_sessions"]["default"] is True
+    assert schema["allow_read_external_sessions"]["default"] is False
     assert schema["history_max_chars"]["default"] == 4000
     assert json.loads(schema["model_aliases"]["default"]) == {}
 
@@ -377,6 +377,7 @@ async def test_llm_prompt_and_explicit_consent(plugin):
     c.clarify.assert_awaited_once_with("r", "q", 7, "蓝色")
 
 
+@pytest.mark.parametrize("plugin", [{"allow_read_external_sessions": True}], indirect=True)
 async def test_tools_model_history_control(plugin):
     p, _, c = plugin
     tools = tools_for(p)

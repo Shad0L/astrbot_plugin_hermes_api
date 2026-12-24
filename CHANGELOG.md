@@ -5,7 +5,7 @@
 - 新增五个 AstrBot LLM 工具，默认需显式提及 Hermes 才能委派任务，可配置主动委派。
 - 支持按窗口查看、切换和重置模型，可配置模型简称及提供商。
 - 新增 `/approve`、`/deny` 与分级自然语言审批。永久授权须使用明确口令，澄清回答须与用户原文一致。
-- 支持只读查询同一 Profile 下其他来源的会话及历史，默认开启。升级前请检查 `allowed_users`，如需隔离历史请关闭 `allow_read_external_sessions`。
+- 支持只读查询同一 Profile 下其他来源的会话及历史，默认关闭。建议先设置 `allowed_users` 白名单，再按需开启 `allow_read_external_sessions`。
 
 ## 0.1.0
 
