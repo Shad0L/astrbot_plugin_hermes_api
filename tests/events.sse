@@ -1,0 +1,44 @@
+: open
+
+id: 1
+data: {"event": "tool.started", "run_id": "r", "timestamp": 1811111100, "tool": "search", "preview": "demo", "tool_call_id": "t", "seq": 1}
+
+: keepalive
+
+id: 2
+data: {"event": "tool.completed", "run_id": "r", "timestamp": 1811111101, "tool": "search", "duration": 1, "error": null, "tool_call_id": "t", "seq": 2}
+
+: keepalive
+
+id: 3
+data: {"event": "approval.request", "run_id": "r", "timestamp": 1811111102, "kind": "approval", "prompt_id": "p", "execution_generation": 1, "command": "echo test", "description": "demo", "choices": ["once", "session", "always", "deny"], "deadline_at": 1811111600, "seq": 3}
+
+: keepalive
+
+id: 4
+data: {"event": "approval.settled", "run_id": "r", "timestamp": 1811111103, "prompt_id": "p", "execution_generation": 1, "seq": 4}
+
+: keepalive
+
+id: 5
+data: {"event": "clarify.request", "run_id": "r", "timestamp": 1811111104, "kind": "clarify", "prompt_id": "q", "execution_generation": 1, "question": "\u989c\u8272\uff1f", "deadline_at": 1811111600, "seq": 5}
+
+: keepalive
+
+id: 6
+data: {"event": "clarify.responded", "run_id": "r", "timestamp": 1811111105, "prompt_id": "q", "execution_generation": 1, "seq": 6}
+
+: keepalive
+
+id: 7
+data: {"event": "message.delta", "run_id": "r", "timestamp": 1811111106, "delta": "\u597d\u4e86", "seq": 7}
+
+: keepalive
+
+id: 8
+data: {"event": "run.completed", "run_id": "r", "timestamp": 1811111107, "output": "\u597d\u4e86", "usage": {"total_tokens": 27}, "completed": true, "interrupted": false, "seq": 8}
+
+: keepalive
+
+: stream closed
+

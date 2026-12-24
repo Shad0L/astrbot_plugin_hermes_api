@@ -1,0 +1,2 @@
+# SSE frames end with a blank line, including the final frame.
+tests/*.sse text eol=lf whitespace=-blank-at-eof

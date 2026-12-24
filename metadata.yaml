@@ -1,0 +1,6 @@
+name: astrbot_plugin_hermes_api
+display_name: Hermes Gateway
+desc: 通过原生 Gateway API 管理 Hermes 会话、进度、审批与澄清
+version: v0.1.0
+author: Shad0L
+repo: https://github.com/Shad0L/astrbot_plugin_hermes_api

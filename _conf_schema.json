@@ -1,0 +1,72 @@
+{
+  "api_base_url": {
+    "description": "Gateway API 根地址",
+    "type": "string",
+    "default": "http://127.0.0.1:8642",
+    "hint": "不含 /v1 或 /p/<profile>"
+  },
+  "profile": {
+    "description": "命名 Profile",
+    "type": "string",
+    "default": "",
+    "hint": "默认 Profile 留空"
+  },
+  "api_key": {
+    "description": "API Key",
+    "type": "string",
+    "default": "",
+    "hint": "使用目标 Profile 的 API_SERVER_KEY，请勿分享配置截图"
+  },
+  "allowed_users": {
+    "description": "允许使用的发送者 ID",
+    "type": "list",
+    "default": [],
+    "hint": "留空时所有人均可发起任务。群聊务必设置白名单"
+  },
+  "quick_prefix": {
+    "description": "任务快捷前缀",
+    "type": "string",
+    "default": ">",
+    "hint": "留空关闭快捷入口"
+  },
+  "auto_create_session": {
+    "description": "首次发送时自动创建会话",
+    "type": "bool",
+    "default": true
+  },
+  "steer_on_busy": {
+    "description": "忙时将新任务作为纠偏",
+    "type": "bool",
+    "default": false
+  },
+  "request_timeout": {
+    "description": "普通请求与 SSE 建连超时（秒）",
+    "type": "int",
+    "default": 30
+  },
+  "approval_timeout": {
+    "description": "审批与澄清最长等待（秒）",
+    "type": "int",
+    "default": 120
+  },
+  "progress_enabled": {
+    "description": "推送进度与心跳",
+    "type": "bool",
+    "default": true
+  },
+  "progress_interval": {
+    "description": "工具进度合并间隔（秒）",
+    "type": "int",
+    "default": 8
+  },
+  "idle_heartbeat": {
+    "description": "空闲心跳（秒，0 关闭）",
+    "type": "int",
+    "default": 60
+  },
+  "max_reply_length": {
+    "description": "单条回复字符上限",
+    "type": "int",
+    "default": 1500
+  }
+}
