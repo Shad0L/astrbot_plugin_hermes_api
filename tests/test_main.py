@@ -1,6 +1,8 @@
 import asyncio
 import importlib
+import json
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -19,7 +21,7 @@ class Event:
 
 
 @pytest.fixture
-async def plugin(tmp_path, monkeypatch):
+async def plugin(tmp_path, monkeypatch, request):
     def group(name):
         def decorate(fn):
             fn.command = lambda name: lambda f: f
@@ -35,20 +37,52 @@ async def plugin(tmp_path, monkeypatch):
         def message(self, text):
             return text
 
-    for path in ("astrbot", "astrbot.api", "astrbot.api.star", "astrbot.api.event"):
+    class FunctionTool:
+        def __class_getitem__(cls, kind):
+            return cls
+
+        def __init__(self, name, description, parameters):
+            self.name, self.description, self.parameters = name, description, parameters
+
+    for path in (
+        "astrbot",
+        "astrbot.api",
+        "astrbot.api.star",
+        "astrbot.api.event",
+        "astrbot.core",
+        "astrbot.core.agent",
+        "astrbot.core.agent.tool",
+        "astrbot.core.astr_agent_context",
+        "astrbot.api.provider",
+    ):
         monkeypatch.setitem(sys.modules, path, ModuleType(path))
+    sys.modules["astrbot.core.agent.tool"].FunctionTool = FunctionTool
+    sys.modules["astrbot.core.astr_agent_context"].AstrAgentContext = object
+    sys.modules["astrbot.api.provider"].ProviderRequest = SimpleNamespace
     star = sys.modules["astrbot.api.star"]
     star.Star = Star
     star.Context = object
     star.StarTools = SimpleNamespace(get_data_dir=lambda name: tmp_path)
     event = sys.modules["astrbot.api.event"]
     event.filter = SimpleNamespace(
-        command_group=group, CustomFilter=object, custom_filter=lambda *a, **kw: lambda f: f
+        command_group=group,
+        CustomFilter=object,
+        custom_filter=lambda *a, **kw: lambda f: f,
+        on_llm_request=lambda: lambda f: f,
+        command=lambda name: lambda f: f,
     )
     event.MessageChain = Chain
     event.AstrMessageEvent = Event
     module = importlib.import_module("..main", __package__)
-    p = module.HermesPlugin(AsyncMock(), {"api_key": "TOPSECRET"})
+    registry = []
+    config = {"api_key": "TOPSECRET", **getattr(request, "param", {})}
+    context = SimpleNamespace(
+        send_message=AsyncMock(),
+        provider_manager=SimpleNamespace(llm_tools=SimpleNamespace(func_list=registry)),
+    )
+    if not config.pop("legacy", False):
+        context.add_llm_tools = Mock(side_effect=lambda *tools: registry.extend(tools))
+    p = module.HermesPlugin(context, config)
     c = p.service.client
     c.approve = AsyncMock()
     c.clarify = AsyncMock()
@@ -56,6 +90,9 @@ async def plugin(tmp_path, monkeypatch):
     c.start_run = AsyncMock(return_value="run")
     c.steer = AsyncMock()
     c.stop = AsyncMock()
+    c.models = AsyncMock(return_value=["google/gemini-pro", "TOPSECRET"])
+    c.list_sessions = AsyncMock(return_value=[{"id": "ext", "source": "cli"}])
+    c.history = AsyncMock(return_value=[{"role": "user", "content": "TOPSECRET hi"}])
     c.close = AsyncMock()
 
     async def stream(rid):
@@ -86,7 +123,7 @@ async def test_run_and_shutdown(plugin):
     assert f.filter(e, {})
     await asyncio.gather(p.shortcut(e), p.shortcut(Event("> duplicate")))
     e.stop_event.assert_called_once()
-    c.start_run.assert_awaited_once_with("session", "go")
+    c.start_run.assert_awaited_once_with("session", "go", model=None, provider=None)
     c.steer.assert_not_awaited()
     await asyncio.sleep(0)
     assert p.service.interactions.pending("o")
@@ -217,3 +254,293 @@ async def test_generated_titles_do_not_collide_across_origins(plugin):
     await p.cmd_new(Event("hermes new", origin="b"))
     first, second = c.create_session.await_args_list
     assert first.args != second.args
+
+
+def tools_for(plugin):
+    return {t.name: t for t in plugin.context.provider_manager.llm_tools.func_list}
+
+
+def wrapper(event):
+    return SimpleNamespace(context=SimpleNamespace(event=event))
+
+
+def pending(p, pid="a", kind="approval"):
+    return p.service.interactions.add(
+        "o",
+        "r",
+        "u",
+        dict(
+            event=f"{kind}.request",
+            prompt_id=pid,
+            execution_generation=7,
+            description="test TOPSECRET",
+            question="color?",
+            command="private-command",
+        ),
+    )
+
+
+def test_schema():
+    schema = json.loads((Path(__file__).parents[1] / "_conf_schema.json").read_text("utf8"))
+    assert schema["enable_llm_tools"]["default"] is True
+    assert schema["llm_tool_mode"]["default"] == "explicit_only"
+    assert schema["allow_read_external_sessions"]["default"] is True
+    assert schema["history_max_chars"]["default"] == 4000
+    assert json.loads(schema["model_aliases"]["default"]) == {}
+
+
+@pytest.mark.parametrize("plugin", [{"enable_llm_tools": False}], indirect=True)
+async def test_disabled(plugin):
+    p, _, _ = plugin
+    pending(p)
+    assert not tools_for(p)
+    req = SimpleNamespace(system_prompt="original")
+    await p.on_llm_request(Event("同意"), req)
+    assert req.system_prompt == "original"
+
+
+async def test_tools_and_acl(plugin):
+    p, _, c = plugin
+    tools = tools_for(p)
+    p.context.add_llm_tools.assert_called_once()
+    assert set(tools) == {
+        "hermes_run_task",
+        "hermes_control",
+        "hermes_model",
+        "hermes_respond",
+        "hermes_read_sessions",
+    }
+    p.service.allowed.add("u")
+    for tool in tools.values():
+        assert "未授权" in await tool.call(wrapper(Event("Hermes", user="other")))
+    run = tools["hermes_run_task"]
+    assert "显式" in run.description
+    await run.call(wrapper(Event("普通聊天")), task="oops")
+    c.start_run.assert_not_awaited()
+    ctx = wrapper(Event("让 Hermes 整理文件"))
+    result = await run.call(ctx, task="整理文件")
+    assert "异步" in result and "简短" in result and "推送" in result
+    await p.terminate()
+    assert not tools_for(p)
+    await run.call(ctx, task="oops")
+    c.start_run.assert_awaited_once()
+
+
+@pytest.mark.parametrize("plugin", [{"legacy": True, "llm_tool_mode": "proactive"}], indirect=True)
+async def test_proactive_legacy(plugin):
+    p, _, c = plugin
+    tools = tools_for(p)
+    assert "主动" in tools["hermes_run_task"].description
+    await tools["hermes_run_task"].call(wrapper(Event("整理文件")), task="go", new_session=True)
+    c.start_run.assert_awaited_once()
+    await p.terminate()
+    assert not tools_for(p)
+
+
+async def test_llm_prompt_and_explicit_consent(plugin):
+    p, _, c = plugin
+    p.service.allowed.add("u")
+    req = SimpleNamespace(system_prompt="原文")
+    await p.on_llm_request(Event("你好"), req)
+    pending(p)
+    await p.on_llm_request(Event("同意", "outsider"), req)
+    await p.on_llm_request(Event("同意", origin="other"), req)
+    assert req.system_prompt == "原文"
+    respond = tools_for(p)["hermes_respond"]
+    for text, decision in [
+        ("继续解释", "once"),
+        ("不同意", "once"),
+        ("同意", "always"),
+        ("仅本次同意", "session"),
+        ("同意", "deny"),
+    ]:
+        event = Event(text)
+        await p.on_llm_request(event, SimpleNamespace(system_prompt=""))
+        await respond.call(wrapper(event), decision=decision)
+    c.approve.assert_not_awaited()
+    event = Event("仅本次同意")
+    await p.on_llm_request(event, req)
+    assert req.system_prompt.startswith("原文")
+    assert all(x in req.system_prompt for x in ("hermes_respond", "严禁", "本轮", "test"))
+    assert "TOPSECRET" not in req.system_prompt and "private-command" not in req.system_prompt
+    await respond.call(wrapper(event), decision="once")
+    c.approve.assert_awaited_once_with("r", "a", 7, "once")
+    pending(p, "b")
+    await respond.call(wrapper(event), decision="once")
+    c.approve.assert_awaited_once()
+    pending(p, "q", "clarify")
+    reply = Event("回复 蓝色")
+    await p.on_llm_request(reply, SimpleNamespace(system_prompt=""))
+    await respond.call(wrapper(reply), decision="clarify", answer="红色")
+    c.clarify.assert_not_awaited()
+    await respond.call(wrapper(reply), decision="clarify", answer="蓝色")
+    c.clarify.assert_awaited_once_with("r", "q", 7, "蓝色")
+
+
+async def test_tools_model_history_control(plugin):
+    p, _, c = plugin
+    tools = tools_for(p)
+    ctx = wrapper(Event("查看 hermes 历史"))
+    history = tools["hermes_read_sessions"]
+    assert "只读" in history.description
+    assert "cli" in await history.call(ctx, action="list_all")
+    text = await history.call(ctx, action="read_history", session_id="ext", limit=2)
+    c.history.assert_awaited_once_with("ext", 2)
+    assert "hi" in text and "TOPSECRET" not in text
+    model = tools["hermes_model"]
+    assert "TOPSECRET" not in await model.call(ctx, action="list")
+    await model.call(ctx, action="set", model="gemini", provider="google")
+    win = await p.service.store.read("o")
+    assert win.model == "google/gemini-pro" and win.provider == "google"
+    await model.call(ctx, action="reset")
+    assert (await p.service.store.read("o")).model is None
+    await p.service.store.add("o", "local", "test")
+    control = tools["hermes_control"]
+    assert "local" in await control.call(ctx, action="status")
+    c.delete_session = AsyncMock()
+    await control.call(ctx, action="del", arg="1")
+    c.delete_session.assert_not_awaited()
+
+
+async def test_deterministic_commands(plugin):
+    p, f, c = plugin
+    p.service.prefix = "/"
+    for text in ("/approve", "/deny 3", "/hermes model gemini"):
+        assert not f.filter(Event(text), {})
+    pending(p)
+    pending(p, "b")
+    await p.cmd_approve(Event("/approve"))
+    await p.cmd_approve(Event("/approve 1 no"))
+    await p.cmd_deny(Event("/deny 2 extra"))
+    c.approve.assert_not_awaited()
+    await p.cmd_approve(Event("/approve 1 session"))
+    c.approve.assert_awaited_once_with("r", "a", 7, "session")
+    await p.cmd_deny(Event("/deny 2"))
+    c.approve.assert_awaited_with("r", "b", 7, "deny")
+    pending(p, "c")
+    await p.cmd_approve(Event("approve"))
+    c.approve.assert_awaited_with("r", "c", 7, "once")
+    await p.cmd_model(Event("/hermes model gemini"))
+    assert (await p.service.store.read("o")).model == "google/gemini-pro"
+    await p.cmd_model(Event("/hermes model reset"))
+    assert (await p.service.store.read("o")).model is None
+
+
+async def test_consent_is_bound_to_visible_number(plugin):
+    p, _, c = plugin
+    tool = tools_for(p)["hermes_respond"]
+    pending(p)
+    pending(p, "b")
+    event = Event("同意")
+    await p.on_llm_request(event, SimpleNamespace(system_prompt=None))
+    result = await tool.call(wrapper(event), decision="once", number=2)
+    assert "编号" in result
+    c.approve.assert_not_awaited()
+    event = Event("2 同意")
+    await p.on_llm_request(event, SimpleNamespace(system_prompt=""))
+    await tool.call(wrapper(event), decision="once", number=1)
+    c.approve.assert_not_awaited()
+    await tool.call(wrapper(event), decision="once", number=2)
+    c.approve.assert_awaited_once_with("r", "b", 7, "once")
+    event = Event("同意")
+    await p.on_llm_request(event, SimpleNamespace(system_prompt=""))
+    p.service.interactions.clear("o", "r")
+    pending(p, "c")
+    await tool.call(wrapper(event), decision="once")
+    c.approve.assert_awaited_once()
+
+
+async def test_plugin_reload_preserves_new_registration(plugin):
+    p, _, c = plugin
+    pending(p)
+    event = Event("同意")
+    await p.on_llm_request(event, SimpleNamespace(system_prompt=""))
+    replacement = type(p)(p.context, p.service.config)
+    try:
+        await p.terminate()
+        assert len(tools_for(replacement)) == 5
+        pending(replacement, "after")
+        replacement.service.client.approve = AsyncMock()
+        await tools_for(replacement)["hermes_respond"].call(wrapper(event), decision="once")
+        replacement.service.client.approve.assert_not_awaited()
+        c.approve.assert_not_awaited()
+    finally:
+        await replacement.terminate()
+
+
+async def test_tiered_tool_and_instructions(plugin):
+    p, f, c = plugin
+    tool = tools_for(p)["hermes_respond"]
+    pending(p)
+    pending(p, "b")
+    req = SimpleNamespace(system_prompt="")
+    event = Event("#2 可以，执行吧")
+    assert not f.filter(event, {})
+    await p.on_llm_request(event, req)
+    for prompt in (req.system_prompt, tool.description):
+        assert all(x in prompt for x in ("永久同意", "确认", "提问", "澄清", "拒绝"))
+    for decision in ("session", "always"):
+        await tool.call(wrapper(event), decision=decision, number=2)
+    c.approve.assert_not_awaited()
+    await tool.call(wrapper(event), decision="once", number=2)
+    c.approve.assert_awaited_once_with("r", "b", 7, "once")
+
+
+@pytest.mark.parametrize("plugin", [{}, {"llm_tool_mode": "proactive"}], indirect=True)
+async def test_permanent_confirmation_and_choices(plugin):
+    p, _, c = plugin
+    tool = tools_for(p)["hermes_respond"]
+    first = pending(p)
+    first.choices = ("once", "deny")
+    for text in ("以后都允许这个操作", "以后都不用问我了", "今后都不需要再问了"):
+        event = Event(text)
+        await p.on_llm_request(event, SimpleNamespace(system_prompt=""))
+        for decision in ("always", "session", "once"):
+            result = await tool.call(wrapper(event), decision=decision)
+            assert "永久同意" in result and "确认" in result
+    for text, decision in [
+        ("同意", "session"),
+        ("可以，执行吧", "always"),
+        ("我不同意这个操作", "once"),
+        ("要拒绝吗？", "deny"),
+        ("永久同意", "always"),
+    ]:
+        event = Event(text)
+        await p.on_llm_request(event, SimpleNamespace(system_prompt=""))
+        await tool.call(wrapper(event), decision=decision)
+    c.approve.assert_not_awaited()
+    pending(p, "b")
+    event = Event("2 永久同意")
+    await p.on_llm_request(event, SimpleNamespace(system_prompt=""))
+    await tool.call(wrapper(event), decision="always")
+    c.approve.assert_awaited_once_with("r", "b", 7, "always")
+
+
+async def test_approval_arriving_after_snapshot_requires_number(plugin):
+    p, _, c = plugin
+    tool = tools_for(p)["hermes_respond"]
+    pending(p)
+    event = Event("同意")
+    await p.on_llm_request(event, SimpleNamespace(system_prompt=""))
+    pending(p, "b")
+    assert "编号" in await tool.call(wrapper(event), decision="once", number=1)
+    for text in ("全部同意", "1 全部同意"):
+        event = Event(text)
+        await p.on_llm_request(event, SimpleNamespace(system_prompt=""))
+        await tool.call(wrapper(event), decision="once", number=1)
+    c.approve.assert_not_awaited()
+
+
+async def test_natural_clarification_with_multiple_prompts(plugin):
+    p, _, c = plugin
+    tool = tools_for(p)["hermes_respond"]
+    pending(p, "q", "clarify")
+    pending(p, "q2", "clarify")
+    event = Event("蓝色")
+    await p.on_llm_request(event, SimpleNamespace(system_prompt=""))
+    await tool.call(wrapper(event), decision="clarify", number=1, answer="蓝色")
+    c.clarify.assert_not_awaited()
+    event = Event("1 选蓝色")
+    await p.on_llm_request(event, SimpleNamespace(system_prompt=""))
+    await tool.call(wrapper(event), decision="clarify", number=1, answer="选蓝色")
+    c.clarify.assert_awaited_once_with("r", "q", 7, "选蓝色")

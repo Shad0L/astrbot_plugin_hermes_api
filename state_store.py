@@ -13,6 +13,8 @@ from pathlib import Path
 class Window:
     sessions: list[dict[str, str]] = field(default_factory=list)
     current: str | None = None
+    model: str | None = None
+    provider: str | None = None
 
     def at(self, index):
         if not 1 <= index <= len(self.sessions):
@@ -59,6 +61,13 @@ class StateStore:
 
     async def read(self, origin):
         return await asyncio.to_thread(self._transaction, origin)
+
+    async def set_model(self, origin, model: str | None, provider: str | None = None) -> Window:
+        def edit(w):
+            w.model = model
+            w.provider = provider if model else None
+
+        return await asyncio.to_thread(self._transaction, origin, edit)
 
     async def add(self, origin, sid, title):
         def edit(w):

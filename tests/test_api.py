@@ -100,6 +100,22 @@ async def test_fallback(gateway, field):
 
 
 @pytest.mark.parametrize(
+    "model,provider,extra",
+    [
+        (None, None, {}),
+        (" ", "provider", {}),
+        ("gemini", "", {"model": "gemini"}),
+        ("gemini", "google", {"model": "gemini", "provider": "google"}),
+    ],
+)
+async def test_run_overrides(gateway, model, provider, extra):
+    client, calls, replies = gateway
+    replies.append((200, {"run_id": "r"}))
+    await client.start_run("sid", "task", model=model, provider=provider)
+    assert [body for _, _, _, body in calls] == [{"session_id": "sid", "input": "task", **extra}]
+
+
+@pytest.mark.parametrize(
     "status,code,match",
     [
         (401, "bad", ".env"),
